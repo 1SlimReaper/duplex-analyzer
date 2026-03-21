@@ -11,12 +11,43 @@ const COUNTIES = {
   Johnston: { rate: 0.0073, label: "Johnston (Clayton / Smithfield)" },
 };
 
+// County-level fallback benchmarks (apartment-comparable, conservative ceilings)
 const RENT_BENCHMARKS = {
   Wake:     { "1BR": [875,  1150], "2BR": [1075, 1375] },
   Durham:   { "1BR": [925,  1200], "2BR": [1125, 1425] },
   Orange:   { "1BR": [975,  1225], "2BR": [1175, 1475] },
   Chatham:  { "1BR": [675,   875], "2BR": [850,  1075] },
   Johnston: { "1BR": [775,   975], "2BR": [925,  1175] },
+};
+
+// City-level benchmarks — tighter and more accurate than county averages
+// These reflect apartment-comparable duplex rents, NOT SFH rents
+const CITY_RENT_BENCHMARKS = {
+  raleigh:          { "1BR": [950,  1250], "2BR": [1175, 1525] },
+  cary:             { "1BR": [1025, 1325], "2BR": [1300, 1675] },
+  apex:             { "1BR": [975,  1275], "2BR": [1250, 1600] },
+  morrisville:      { "1BR": [1050, 1350], "2BR": [1325, 1700] },
+  "holly springs":  { "1BR": [950,  1225], "2BR": [1175, 1500] },
+  "fuquay-varina":  { "1BR": [875,  1125], "2BR": [1075, 1375] },
+  "fuquay varina":  { "1BR": [875,  1125], "2BR": [1075, 1375] },
+  garner:           { "1BR": [900,  1175], "2BR": [1100, 1400] },
+  "wake forest":    { "1BR": [925,  1200], "2BR": [1150, 1450] },
+  knightdale:       { "1BR": [875,  1150], "2BR": [1075, 1375] },
+  wendell:          { "1BR": [825,  1075], "2BR": [1025, 1300] },
+  zebulon:          { "1BR": [775,  1000], "2BR": [975,  1225] },
+  angier:           { "1BR": [750,   975], "2BR": [950,  1200] },
+  rolesville:       { "1BR": [875,  1150], "2BR": [1075, 1375] },
+  durham:           { "1BR": [950,  1225], "2BR": [1150, 1475] },
+  "chapel hill":    { "1BR": [1025, 1325], "2BR": [1275, 1625] },
+  carrboro:         { "1BR": [975,  1250], "2BR": [1225, 1550] },
+  hillsborough:     { "1BR": [825,  1075], "2BR": [1025, 1300] },
+  pittsboro:        { "1BR": [775,   975], "2BR": [950,  1200] },
+  "siler city":     { "1BR": [625,   825], "2BR": [800,  1025] },
+  clayton:          { "1BR": [800,  1025], "2BR": [975,  1250] },
+  smithfield:       { "1BR": [725,   950], "2BR": [900,  1150] },
+  selma:            { "1BR": [650,   850], "2BR": [825,  1050] },
+  "four oaks":      { "1BR": [625,   825], "2BR": [800,  1025] },
+  benson:           { "1BR": [600,   800], "2BR": [775,  1000] },
 };
 
 const CITY_TO_COUNTY = {
@@ -34,6 +65,61 @@ const CITY_TO_COUNTY = {
 const GROSS_ANNUAL  = 110000;
 const GROSS_MONTHLY = GROSS_ANNUAL / 12;
 const CASH_RESERVES = 120000;
+
+/* ═══════════════════════════════════════════════════
+   RENT ESTIMATOR
+   City → County → Fallback hierarchy
+   Adjusted for sqft band and year built
+═══════════════════════════════════════════════════ */
+function estimateUnitRent({ city, county, size, totalSqft, yearBuilt }) {
+  const cityKey = (city || "").trim().toLowerCase();
+  const cityRange  = CITY_RENT_BENCHMARKS[cityKey]?.[size];
+  const countyRange = RENT_BENCHMARKS[county]?.[size];
+
+  let low, high, source;
+  if (cityRange)        { [low, high] = cityRange;    source = "city";    }
+  else if (countyRange) { [low, high] = countyRange;  source = "county";  }
+  else                  { [low, high] = [800, 1100];  source = "fallback";}
+
+  const spread = high - low;
+
+  // sqft band adjustment — position within range
+  const perUnit = totalSqft ? totalSqft / 2 : null;
+  let factor = 0.35; // default: lower-mid
+  if (perUnit) {
+    if (size === "1BR") {
+      if (perUnit < 650)       factor = 0.10;
+      else if (perUnit <= 850) factor = 0.35;
+      else                     factor = 0.65;
+    } else {
+      if (perUnit < 850)        factor = 0.10;
+      else if (perUnit <= 1100) factor = 0.35;
+      else                      factor = 0.65;
+    }
+  }
+
+  // year built age modifier — older stock commands less rent unless renovated
+  let age = 1.0;
+  const yr = parseInt(yearBuilt);
+  if (yr && yr < 1975)      age = 0.94;
+  else if (yr && yr < 1995) age = 0.97;
+
+  return {
+    low:    Math.round(low * age),
+    base:   Math.round((low + spread * factor) * age),
+    high:   Math.round(high * age),
+    source,
+    perUnit: perUnit ? Math.round(perUnit) : null,
+    yearBuilt: yr || null,
+  };
+}
+
+function estimatePropertyRents(row) {
+  const sqft = parseFloat(String(row.sqft).replace(/[^0-9.]/g, "")) || null;
+  const u1 = estimateUnitRent({ city:row.city, county:row.county, size:row.u1Size, totalSqft:sqft, yearBuilt:row.yearBuilt });
+  const u2 = estimateUnitRent({ city:row.city, county:row.county, size:row.u2Size, totalSqft:sqft, yearBuilt:row.yearBuilt });
+  return { u1, u2 };
+}
 
 /* ═══════════════════════════════════════════════════
    MATH
@@ -96,9 +182,12 @@ function runAnalysis(price, county, u1Rent, u2Rent, u1Size, u2Size, downPct, hoa
   };
 }
 
-function midRent(county, size) {
-  const bm = RENT_BENCHMARKS[county]?.[size];
-  return bm ? Math.round((bm[0] + bm[1]) / 2) : 1000;
+// Run 3 scenarios for sensitivity display
+function runScenarios(price, county, u1Rent, u2Rent, u1Size, u2Size, downPct, hoaAmt, rate, pmiRate, insRate) {
+  const cons = runAnalysis(price, county, Math.round(u1Rent*0.88), Math.round(u2Rent*0.88), u1Size, u2Size, downPct, hoaAmt, rate, pmiRate, insRate);
+  const base = runAnalysis(price, county, u1Rent, u2Rent, u1Size, u2Size, downPct, hoaAmt, rate, pmiRate, insRate);
+  const opt  = runAnalysis(price, county, Math.round(u1Rent*1.10), Math.round(u2Rent*1.10), u1Size, u2Size, downPct, hoaAmt, rate, pmiRate, insRate);
+  return { cons, base, opt };
 }
 
 function bedsToSizes(totalBeds) {
@@ -281,6 +370,59 @@ function Badge({ label, color, bg, bdr }) {
   );
 }
 
+function SourcePill({ source }) {
+  const cfg = {
+    city:     { label:"city benchmark",    color:T.green,  bg:T.greenLt,  bdr:T.greenBdr  },
+    county:   { label:"county benchmark",  color:T.yellow, bg:T.yellowLt, bdr:T.yellowBdr },
+    fallback: { label:"fallback estimate", color:T.red,    bg:T.redLt,    bdr:T.redBdr    },
+  }[source] || { label:source, color:T.muted, bg:T.surf, bdr:T.bdr };
+  return (
+    <span style={{ display:"inline-block",background:cfg.bg,border:`1px solid ${cfg.bdr}`,color:cfg.color,fontFamily:T.mono,fontSize:8,fontWeight:600,letterSpacing:"0.07em",padding:"1px 6px",borderRadius:3,whiteSpace:"nowrap" }}>
+      {cfg.label}
+    </span>
+  );
+}
+
+/* ═══════════════════════════════════════════════════
+   SCENARIO BAND — used in both Analyzer and Scanner
+═══════════════════════════════════════════════════ */
+function ScenarioBand({ price, county, u1Rent, u2Rent, u1Size, u2Size, downPct, hoa, rate, pmiRate, insRate }) {
+  const pr = parseFloat(price); if (!pr) return null;
+  const { cons, base, opt } = runScenarios(pr, county, parseFloat(u1Rent)||0, parseFloat(u2Rent)||0,
+    u1Size, u2Size, parseFloat(downPct)||5, parseFloat(hoa)||0,
+    parseFloat(rate)||6.875, parseFloat(pmiRate)||0.85, parseFloat(insRate)||0.55);
+
+  const rows = [
+    { label:"Conservative (−12%)", r:cons, note:"Market softens / vacancy runs higher" },
+    { label:"Your Estimate",        r:base, note:"Entered rents at current market"      },
+    { label:"Optimistic (+10%)",    r:opt,  note:"Strong leasing / above average unit"  },
+  ];
+
+  return (
+    <div style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:8,padding:"14px 16px",boxShadow:T.shadow,gridColumn:"1 / -1" }}>
+      <p style={{ fontFamily:T.mono,fontSize:9,letterSpacing:"0.13em",textTransform:"uppercase",color:T.faint,margin:"0 0 12px",fontWeight:500 }}>
+        Rent Sensitivity — Three Scenarios
+      </p>
+      <p style={{ fontSize:10,color:T.muted,margin:"0 0 12px",lineHeight:1.65 }}>
+        How does this property perform if rents come in above or below your estimate? The conservative scenario is your underwriting floor.
+      </p>
+      <div style={{ display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10 }}>
+        {rows.map(({ label, r, note }) => (
+          <div key={label} style={{ background:r.vBg,border:`1px solid ${r.vBdr}`,borderLeft:`3px solid ${r.vColor}`,borderRadius:7,padding:"12px 14px" }}>
+            <div style={{ fontFamily:T.mono,fontSize:9,color:r.vColor,fontWeight:700,letterSpacing:"0.08em",textTransform:"uppercase",marginBottom:6 }}>{label}</div>
+            <div style={{ fontFamily:T.mono,fontSize:20,fontWeight:700,color:r.vColor,lineHeight:1 }}>{f$(r.stabCF)}<span style={{ fontSize:11 }}>/mo</span></div>
+            <div style={{ fontFamily:T.mono,fontSize:9,color:r.vColor,marginTop:4,marginBottom:8 }}>{r.verdict}</div>
+            <div style={{ fontSize:9,color:T.textMid,borderTop:`1px solid ${r.vBdr}`,paddingTop:6,lineHeight:1.55 }}>
+              <div>U1: {f$(r.u1Rent)} · U2: {f$(r.u2Rent)}</div>
+              <div style={{ color:T.muted,marginTop:2 }}>{note}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ═══════════════════════════════════════════════════
    APP
 ═══════════════════════════════════════════════════ */
@@ -312,8 +454,10 @@ export default function App() {
   function loadFromCSV(row) {
     setPrice(String(row.price)); setCounty(row.county);
     setU1Size(row.u1Size); setU2Size(row.u2Size);
-    setU1Rent(String(midRent(row.county,row.u1Size)));
-    setU2Rent(String(midRent(row.county,row.u2Size)));
+    // Use the city-aware base estimate when loading from scanner
+    const { u1, u2 } = estimatePropertyRents(row);
+    setU1Rent(String(u1.base));
+    setU2Rent(String(u2.base));
     setHoa(String(row.hoa||0)); setDown("5"); setTab("analyze");
   }
 
@@ -372,7 +516,9 @@ export default function App() {
               <Field label="HOA / Month ($)" value={hoa} onChange={setHoa} placeholder="0" />
               <Divider />
               <SecLabel>Unit Mix & Rents</SecLabel>
-              <p style={{ fontSize:10,color:T.muted,margin:"0 0 10px",lineHeight:1.65 }}>Enter actual in-place rents first. If unavailable, use apartment-comparable rates — not SFH rents.</p>
+              <p style={{ fontSize:10,color:T.muted,margin:"0 0 10px",lineHeight:1.65 }}>
+                Enter actual in-place rents first. If unavailable, use apartment-comparable rates — not SFH rents.
+              </p>
               <Sel label="Unit 1 size (you live here)" value={u1Size} onChange={setU1Size} options={[["1BR","1 Bedroom"],["2BR","2 Bedrooms"]]} />
               <Field label="Unit 1 market rent ($/mo)" value={u1Rent} onChange={setU1Rent} />
               {a?.u1Fl && <WarnBox>⚠ Exceeds conservative {county} {u1Size} ceiling ({f$(RENT_BENCHMARKS[county]?.[u1Size]?.[1])}/mo).</WarnBox>}
@@ -415,7 +561,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  {a.anyFl && <WarnBox>⚠ RENT WARNING — One or more rents exceed conservative benchmarks for {county} County. Do not use SFH rents for duplexes. Obtain actual in-place rents before relying on this result.</WarnBox>}
+                  {a.anyFl && <WarnBox>⚠ RENT WARNING — One or more rents exceed conservative benchmarks for {county} County. Obtain actual in-place rents before relying on this result.</WarnBox>}
 
                   <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:12 }}>
                     <Card title="Cash to Close">
@@ -485,6 +631,12 @@ export default function App() {
                       <MRow label="Cash-on-Cash (stabilized)" value={fp(a.coc)}           vc={a.coc>0?T.green:a.coc>-4?T.yellow:T.red} />
                       <MRow label="Closing + Down (total)"    value={f$(a.cashReq)} />
                     </Card>
+
+                    {/* Rent Sensitivity — spans full width */}
+                    <ScenarioBand
+                      price={price} county={county} u1Rent={u1Rent} u2Rent={u2Rent}
+                      u1Size={u1Size} u2Size={u2Size} downPct={downPct} hoa={hoa}
+                      rate={rate} pmiRate={pmiRate} insRate={insRate} />
                   </div>
 
                   <div style={{ marginTop:18,textAlign:"right",display:"flex",justifyContent:"flex-end",alignItems:"center",gap:12 }}>
@@ -537,10 +689,15 @@ function CsvScanner({ g, onLoad }) {
       const { rows, unmapped } = parseRedfin(e.target.result);
       setUnmapped(unmapped);
       const analyzed = rows.map(row => {
-        const u1r = midRent(row.county,row.u1Size);
-        const u2r = midRent(row.county,row.u2Size);
+        // Use city-aware estimator — conservative base for underwriting
+        const { u1, u2 } = estimatePropertyRents(row);
+        const u1r = u1.base;
+        const u2r = u2.base;
         const a = runAnalysis(row.price,row.county,u1r,u2r,row.u1Size,row.u2Size,5,row.hoa,g.rate,g.pmiRate,g.insRate);
-        return { ...row,u1Rent:u1r,u2Rent:u2r,...a };
+        // Also compute low/high scenarios for the expanded panel
+        const aCons = runAnalysis(row.price,row.county,u1.low,u2.low,row.u1Size,row.u2Size,5,row.hoa,g.rate,g.pmiRate,g.insRate);
+        const aHigh = runAnalysis(row.price,row.county,u1.high,u2.high,row.u1Size,row.u2Size,5,row.hoa,g.rate,g.pmiRate,g.insRate);
+        return { ...row, u1Rent:u1r, u2Rent:u2r, rentMeta:{u1,u2}, stabCFLow:aCons.stabCF, stabCFHigh:aHigh.stabCF, ...a };
       });
       analyzed.sort((a,b)=>b.stabCF-a.stabCF);
       setResults(analyzed); setExpanded(null);
@@ -548,7 +705,11 @@ function CsvScanner({ g, onLoad }) {
     reader.readAsText(file);
   }
 
-  const cnt = { pass:results.filter(r=>r.verdict==="PASS").length, bl:results.filter(r=>r.verdict==="BORDERLINE").length, rej:results.filter(r=>r.verdict==="REJECTED").length };
+  const cnt = {
+    pass:results.filter(r=>r.verdict==="PASS").length,
+    bl:results.filter(r=>r.verdict==="BORDERLINE").length,
+    rej:results.filter(r=>r.verdict==="REJECTED").length
+  };
 
   if (!results.length) return (
     <div style={{ padding:"32px 28px" }}>
@@ -570,9 +731,9 @@ function CsvScanner({ g, onLoad }) {
       </div>
       <div style={{ display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:12,marginTop:20 }}>
         {[
-          ["🗺","Auto County Mapping","Cities mapped to Triangle counties automatically. Unknown cities flagged and defaulted to Wake County."],
-          ["📐","Conservative Rent Estimates","Rents auto-filled from county benchmark midpoints. No SFH rents. Override any property in the full analyzer."],
-          ["↓","Ranked by Cash Flow","All properties sorted best-to-worst stabilized cash flow. PASS / BORDERLINE / REJECTED verdict for each."],
+          ["🗺","City-Level Rent Benchmarks","Rents estimated at city level first (e.g. Raleigh vs Zebulon), not just county. Adjusted for unit sqft and year built."],
+          ["📊","Three Scenarios per Property","Each property shows conservative / base / optimistic cash flows so you see the full range, not just one number."],
+          ["↓","Ranked by Base Cash Flow","Properties sorted best-to-worst on the base scenario. Click any row to see all three scenarios and the rent source."],
         ].map(([icon,title,desc])=>(
           <div key={title} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:8,padding:"16px 18px",boxShadow:T.shadow }}>
             <div style={{ fontSize:22,marginBottom:8 }}>{icon}</div>
@@ -586,16 +747,15 @@ function CsvScanner({ g, onLoad }) {
 
   return (
     <div style={{ padding:"22px 28px" }}>
-      {/* Header row */}
       <div style={{ display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14,flexWrap:"wrap",gap:10 }}>
         <div>
           <div style={{ fontWeight:700,fontSize:16,color:T.text }}>{fileName}</div>
           <div style={{ fontSize:11,color:T.muted,marginTop:2 }}>{results.length} properties · ranked by stabilized cash flow (best → worst)</div>
         </div>
         <div style={{ display:"flex",gap:8,alignItems:"center",flexWrap:"wrap" }}>
-          <Badge label={`${cnt.pass} PASS`}       color={T.green}  bg={T.greenLt}  bdr={T.greenBdr} />
-          <Badge label={`${cnt.bl} BORDERLINE`}   color={T.yellow} bg={T.yellowLt} bdr={T.yellowBdr} />
-          <Badge label={`${cnt.rej} REJECTED`}    color={T.red}    bg={T.redLt}    bdr={T.redBdr} />
+          <Badge label={`${cnt.pass} PASS`}     color={T.green}  bg={T.greenLt}  bdr={T.greenBdr} />
+          <Badge label={`${cnt.bl} BORDERLINE`} color={T.yellow} bg={T.yellowLt} bdr={T.yellowBdr} />
+          <Badge label={`${cnt.rej} REJECTED`}  color={T.red}    bg={T.redLt}    bdr={T.redBdr} />
           <button onClick={()=>{setResults([]);setFileName(null);setUnmapped([]);}}
             style={{ background:T.surf,border:`1px solid ${T.bdr}`,color:T.textMid,fontSize:12,fontFamily:T.sans,padding:"5px 14px",borderRadius:5,cursor:"pointer",marginLeft:4 }}>
             ↩ New File
@@ -603,13 +763,15 @@ function CsvScanner({ g, onLoad }) {
         </div>
       </div>
 
-      {unmapped.length>0 && <WarnBox>⚠ Cities not in county map — defaulted to Wake Co.: <strong>{unmapped.join(", ")}</strong>. Verify county for these in the full analyzer.</WarnBox>}
-      <InfoBox>Rents estimated from conservative county benchmark midpoints (5% down assumed). Click any row to expand, then open in the full analyzer to adjust and run a precise model.</InfoBox>
+      {unmapped.length>0 && <WarnBox>⚠ Cities not in county map — defaulted to Wake Co.: <strong>{unmapped.join(", ")}</strong>. Verify county in the full analyzer.</WarnBox>}
+      <InfoBox>
+        Rents estimated using city-level benchmarks where available, adjusted for sqft and year built. Base scenario shown in table — click any row for conservative / base / optimistic range and rent source detail.
+      </InfoBox>
 
       {/* Column headers */}
-      <div style={{ display:"grid",gridTemplateColumns:"36px 1fr 96px 92px 110px 76px 76px 92px",padding:"7px 14px 7px 16px",background:T.surf,border:`1px solid ${T.bdr}`,borderBottom:"none",borderRadius:"8px 8px 0 0",fontSize:9,fontFamily:T.mono,fontWeight:600,color:T.faint,letterSpacing:"0.1em",textTransform:"uppercase" }}>
+      <div style={{ display:"grid",gridTemplateColumns:"36px 1fr 96px 92px 140px 76px 76px 92px",padding:"7px 14px 7px 16px",background:T.surf,border:`1px solid ${T.bdr}`,borderBottom:"none",borderRadius:"8px 8px 0 0",fontSize:9,fontFamily:T.mono,fontWeight:600,color:T.faint,letterSpacing:"0.1em",textTransform:"uppercase" }}>
         <div>#</div><div>Address</div><div>Price</div><div>Verdict</div>
-        <div style={{ textAlign:"right" }}>Stab. CF/mo</div>
+        <div style={{ textAlign:"right" }}>CF Range (low→high)</div>
         <div style={{ textAlign:"right" }}>Yield</div>
         <div style={{ textAlign:"right" }}>CoC</div>
         <div style={{ textAlign:"right" }}>Cash Req.</div>
@@ -619,41 +781,101 @@ function CsvScanner({ g, onLoad }) {
       <div style={{ border:`1px solid ${T.bdr}`,borderRadius:"0 0 10px 10px",overflow:"hidden" }}>
         {results.map((r,i)=>{
           const open=expanded===i;
+          const src = r.rentMeta?.u1?.source || "county";
           return (
             <div key={i} style={{ borderLeft:`3px solid ${r.vColor}`,borderBottom:i<results.length-1?`1px solid ${T.bdrLt}`:"none" }}>
               <div onClick={()=>setExpanded(open?null:i)}
-                style={{ display:"grid",gridTemplateColumns:"36px 1fr 96px 92px 110px 76px 76px 92px",padding:"11px 14px 11px 13px",background:open?T.accentLt:i%2===0?T.card:T.surf,cursor:"pointer",alignItems:"center" }}>
+                style={{ display:"grid",gridTemplateColumns:"36px 1fr 96px 92px 140px 76px 76px 92px",padding:"11px 14px 11px 13px",background:open?T.accentLt:i%2===0?T.card:T.surf,cursor:"pointer",alignItems:"center" }}>
                 <div style={{ fontFamily:T.mono,fontSize:11,color:T.faint,fontWeight:600 }}>{i+1}</div>
                 <div>
                   <div style={{ fontWeight:600,fontSize:13,color:T.text }}>{r.address}</div>
-                  <div style={{ fontSize:10,color:T.muted,marginTop:2 }}>
-                    {r.city} · {r.county} Co.{!r.countyMapped&&<span style={{ color:T.yellow }}> ⚠</span>} · {r.beds}bd · {r.u1Size}/{r.u2Size} · {r.dom} DOM
+                  <div style={{ fontSize:10,color:T.muted,marginTop:2,display:"flex",alignItems:"center",gap:6,flexWrap:"wrap" }}>
+                    <span>{r.city} · {r.county} Co.{!r.countyMapped&&<span style={{ color:T.yellow }}> ⚠</span>}</span>
+                    <span>· {r.beds}bd · {r.u1Size}/{r.u2Size}</span>
+                    {r.yearBuilt!=="—" && <span>· {r.yearBuilt}</span>}
+                    <span>· {r.dom} DOM</span>
+                    <SourcePill source={src} />
                   </div>
                 </div>
                 <div style={{ fontFamily:T.mono,fontSize:13,color:T.text,fontWeight:500 }}>{f$(r.price)}</div>
                 <div><VBadge verdict={r.verdict} vColor={r.vColor} vBg={r.vBg} vBdr={r.vBdr} /></div>
-                <div style={{ fontFamily:T.mono,fontSize:15,fontWeight:700,color:r.vColor,textAlign:"right" }}>{f$(r.stabCF)}</div>
+                {/* CF range column */}
+                <div style={{ textAlign:"right" }}>
+                  <div style={{ fontFamily:T.mono,fontSize:13,fontWeight:700,color:r.vColor }}>{f$(r.stabCF)}</div>
+                  <div style={{ fontFamily:T.mono,fontSize:9,color:T.muted,marginTop:1 }}>
+                    <span style={{ color:r.stabCFLow>=-400?T.green:T.red }}>{f$(r.stabCFLow)}</span>
+                    <span style={{ color:T.faint }}> → </span>
+                    <span style={{ color:r.stabCFHigh>=-400?T.green:T.yellow }}>{f$(r.stabCFHigh)}</span>
+                  </div>
+                </div>
                 <div style={{ fontFamily:T.mono,fontSize:12,textAlign:"right",color:r.gry>7?T.green:r.gry>5.5?T.yellow:T.red }}>{fp(r.gry)}</div>
                 <div style={{ fontFamily:T.mono,fontSize:12,textAlign:"right",color:r.coc>0?T.green:r.coc>-4?T.yellow:T.red }}>{fp(r.coc)}</div>
                 <div style={{ fontFamily:T.mono,fontSize:12,color:T.textMid,textAlign:"right" }}>{f$(r.cashReq)}</div>
               </div>
+
+              {/* Expanded panel */}
               {open && (
                 <div style={{ background:"#f4f8fd",borderTop:`1px solid #c8d8ea`,padding:"16px 18px" }}>
-                  <div style={{ display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:10,marginBottom:14 }}>
-                    {[["PITI + PMI",f$(r.piti)],["Gross Rent/mo",f$(r.grossRent)],[`Est. Rents (${r.u1Size}+${r.u2Size})`,`${f$(r.u1Rent)} + ${f$(r.u2Rent)}`],["NOI / mo",f$(r.noi)],["Cash to Close",f$(r.cashReq)],["Post-Close Cash",f$(CASH_RESERVES-r.cashReq)],["DTI Burden (P1)",fp(r.dtiPctUsed)],["Price/Rent Ratio",r.ptr.toFixed(1)+"×"]].map(([lbl,val])=>(
-                      <div key={lbl} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:7,padding:"10px 13px",boxShadow:T.shadow }}>
-                        <div style={{ fontFamily:T.mono,fontSize:9,color:T.faint,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:4 }}>{lbl}</div>
-                        <div style={{ fontFamily:T.mono,fontSize:15,fontWeight:700,color:T.text }}>{val}</div>
+                  {/* Rent source detail */}
+                  <div style={{ display:"grid",gridTemplateColumns:"repeat(2,1fr)",gap:10,marginBottom:12 }}>
+                    {[
+                      { label:`Unit 1 (${r.u1Size}) Est. Rents`, u:r.rentMeta?.u1 },
+                      { label:`Unit 2 (${r.u2Size}) Est. Rents`, u:r.rentMeta?.u2 },
+                    ].map(({ label, u }) => u ? (
+                      <div key={label} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:7,padding:"10px 13px",boxShadow:T.shadow }}>
+                        <div style={{ fontFamily:T.mono,fontSize:9,color:T.faint,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:6 }}>{label}</div>
+                        <div style={{ display:"flex",gap:10,alignItems:"baseline",marginBottom:6 }}>
+                          <div style={{ fontFamily:T.mono,fontSize:13,fontWeight:700,color:T.red }}>{f$(u.low)}</div>
+                          <div style={{ fontFamily:T.mono,fontSize:15,fontWeight:700,color:T.text }}>{f$(u.base)}</div>
+                          <div style={{ fontFamily:T.mono,fontSize:13,fontWeight:700,color:T.green }}>{f$(u.high)}</div>
+                          <div style={{ fontSize:9,color:T.muted }}>low · base · high</div>
+                        </div>
+                        <div style={{ display:"flex",gap:6,alignItems:"center",flexWrap:"wrap" }}>
+                          <SourcePill source={u.source} />
+                          {u.perUnit && <span style={{ fontSize:9,color:T.muted }}>{u.perUnit} sf/unit est.</span>}
+                          {u.yearBuilt && u.yearBuilt < 1995 && <span style={{ fontSize:9,color:T.yellow }}>age adj. applied</span>}
+                        </div>
+                      </div>
+                    ) : null)}
+                  </div>
+
+                  {/* Three scenario cards */}
+                  <div style={{ display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:12 }}>
+                    {[
+                      { label:"Conservative (low rents)", cf:r.stabCFLow,  u1r:r.rentMeta?.u1?.low,  u2r:r.rentMeta?.u2?.low  },
+                      { label:"Base estimate",            cf:r.stabCF,     u1r:r.rentMeta?.u1?.base, u2r:r.rentMeta?.u2?.base },
+                      { label:"Optimistic (high rents)",  cf:r.stabCFHigh, u1r:r.rentMeta?.u1?.high, u2r:r.rentMeta?.u2?.high },
+                    ].map(({ label, cf, u1r, u2r }) => {
+                      const vc = cf>=-400?T.green:cf>=-560?T.yellow:T.red;
+                      return (
+                        <div key={label} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderLeft:`3px solid ${vc}`,borderRadius:7,padding:"10px 13px",boxShadow:T.shadow }}>
+                          <div style={{ fontFamily:T.mono,fontSize:9,color:T.faint,letterSpacing:"0.09em",textTransform:"uppercase",marginBottom:4 }}>{label}</div>
+                          <div style={{ fontFamily:T.mono,fontSize:17,fontWeight:700,color:vc }}>{f$(cf)}/mo</div>
+                          <div style={{ fontSize:9,color:T.muted,marginTop:3 }}>{f$(u1r)} + {f$(u2r)}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Key metrics */}
+                  <div style={{ display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:10,marginBottom:12 }}>
+                    {[["PITI + PMI",f$(r.piti)],["NOI / mo",f$(r.noi)],["Cash to Close",f$(r.cashReq)],["Post-Close Cash",f$(CASH_RESERVES-r.cashReq)],["DTI Burden (P1)",fp(r.dtiPctUsed)],["Price/Rent",r.ptr.toFixed(1)+"×"],["Year Built",r.yearBuilt],["Sqft",r.sqft]].map(([lbl,val])=>(
+                      <div key={lbl} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:7,padding:"9px 12px",boxShadow:T.shadow }}>
+                        <div style={{ fontFamily:T.mono,fontSize:9,color:T.faint,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:3 }}>{lbl}</div>
+                        <div style={{ fontFamily:T.mono,fontSize:14,fontWeight:700,color:T.text }}>{val}</div>
                       </div>
                     ))}
                   </div>
+
                   <div style={{ display:"flex",gap:10,alignItems:"center",flexWrap:"wrap" }}>
                     <button onClick={()=>onLoad(r)}
                       style={{ background:T.accent,border:"none",color:"#fff",fontFamily:T.sans,fontWeight:600,fontSize:12,padding:"9px 20px",borderRadius:6,cursor:"pointer",boxShadow:"0 2px 6px rgba(44,111,168,0.3)" }}>
                       Open in Analyzer →
                     </button>
                     {r.url && <a href={r.url} target="_blank" rel="noreferrer" style={{ color:T.accent,fontSize:12,textDecoration:"none",fontWeight:500,border:`1px solid ${T.bdr}`,padding:"8px 16px",borderRadius:6,background:T.card }}>View on Redfin ↗</a>}
-                    <span style={{ fontSize:10,color:T.muted,fontStyle:"italic" }}>Rents from conservative {r.county} Co. benchmarks midpoint. Override in analyzer.</span>
+                    <span style={{ fontSize:10,color:T.muted,fontStyle:"italic" }}>
+                      Rent source: {src} benchmark{r.rentMeta?.u1?.perUnit ? ` · ~${r.rentMeta.u1.perUnit} sf/unit` : ""}. Override in full analyzer.
+                    </span>
                   </div>
                 </div>
               )}
@@ -666,12 +888,10 @@ function CsvScanner({ g, onLoad }) {
 }
 
 /* ═══════════════════════════════════════════════════
-   SEQUENCE PLANNER — helpers at module level so they
-   never get recreated on state change (fixes focus loss
-   and scroll reset on every keystroke)
+   SEQUENCE PLANNER — helpers at module level
 ═══════════════════════════════════════════════════ */
-function dtiColor(pct)  { return pct>43?T.red :pct>38?T.yellow:T.green;    }
-function dtiStatus(pct) { return pct>43?"OVER LIMIT":pct>38?"CAUTION":"CLEAR"; }
+function dtiColor(pct)  { return pct>43?T.red :pct>38?T.yellow:T.green;         }
+function dtiStatus(pct) { return pct>43?"OVER LIMIT":pct>38?"CAUTION":"CLEAR";  }
 function dtiBg(pct)     { return pct>43?T.redLt :pct>38?T.yellowLt:T.greenLt;  }
 function dtiBdr(pct)    { return pct>43?T.redBdr:pct>38?T.yellowBdr:T.greenBdr; }
 
@@ -820,7 +1040,11 @@ function SequencePlanner({ savedP1, gRate, gPmi, gIns }) {
       </PhaseCard>
 
       <div style={{ display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:14,marginTop:4 }}>
-        {[["Rent Underwriting Method","Use actual in-place rents first. If unavailable, underwrite at apartment-comparable rates for the specific county — not citywide averages, not SFH rents. Benchmarks are conservative ceilings, not targets."],["DTI — 75% Rental Offset Rule","When duplexes convert to rentals, lenders offset 75% of documented gross rents against PITI. The remainder flows to your DTI. Strong rent coverage leaves room for the next purchase and the final home."],["Market Context","Triangle duplex inventory is thin and rent-to-price ratios are structurally weak. Most listings will correctly fail the –$400 threshold. The model rejects bad properties — that is not a bug. Underwrite conservatively."]].map(([h,body])=>(
+        {[
+          ["Rent Underwriting Method","Use actual in-place rents first. If unavailable, underwrite at apartment-comparable rates for the specific city — not county averages, not SFH rents. Benchmarks are conservative ceilings, not targets."],
+          ["DTI — 75% Rental Offset Rule","When duplexes convert to rentals, lenders offset 75% of documented gross rents against PITI. The remainder flows to your DTI. Strong rent coverage leaves room for the next purchase and the final home."],
+          ["Market Context","Triangle duplex inventory is thin and rent-to-price ratios are structurally weak. Most listings will correctly fail the –$400 threshold. The model rejects bad properties — that is not a bug. Underwrite conservatively."],
+        ].map(([h,body])=>(
           <div key={h} style={{ background:T.card,border:`1px solid ${T.bdr}`,borderRadius:8,padding:"14px 16px",boxShadow:T.shadow }}>
             <div style={{ fontFamily:T.mono,fontSize:9,letterSpacing:"0.12em",textTransform:"uppercase",color:T.accent,marginBottom:6,fontWeight:600 }}>{h}</div>
             <div style={{ fontSize:10,color:T.muted,lineHeight:1.7 }}>{body}</div>
@@ -830,3 +1054,4 @@ function SequencePlanner({ savedP1, gRate, gPmi, gIns }) {
     </div>
   );
 }
+
